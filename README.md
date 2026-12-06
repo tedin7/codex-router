@@ -2647,3 +2647,12 @@ References: [Kimi Code CLI OAuth](https://www.kimi.com/help/kimi-code/cli-gettin
 and [opencodex](https://github.com/lidge-jun/opencodex).
 
 MIT licensed. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+
+---
+
+## Production Dev-Kits & AI Infra Audits
+
+- [Self-Hosted Hybrid LLM Gateway + CI Eval Runner](https://tommaso83.gumroad.com/l/hybrid-llm-gateway) (EUR 79)
+- [arvos-todo Lite: Multi-Agent Task Harness](https://tommaso83.gumroad.com/l/arvos-todo-lite) (EUR 39)
+- [MCP Server Security & Prompt-Injection Auditor](https://tommaso83.gumroad.com/l/mcp-security-auditor) (EUR 79)
+- 60-min AI Infra Audit: https://cal.com/tommaso-de-rosa-qz04uf/ai-audit-60min | Catalog: https://tedin7.github.io/
