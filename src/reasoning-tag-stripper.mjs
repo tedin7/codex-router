@@ -1,3 +1,4 @@
+import { isAscii } from "node:buffer";
 import { Transform } from "node:stream";
 
 // Qwen (and other reasoning models bridged through LiteLLM's chat-completions
@@ -174,6 +175,7 @@ function terminatorEnd(text, grammar) {
 // stored message content, where the whole text is in hand.
 export function stripThinkTags(text, options) {
   if (typeof text !== "string") return text;
+  if (!text.includes("<")) return text;
   const grammar = grammarFor(options);
   if (!grammar.hasRe.test(text)) return text;
   const cut = grammar.nonce ? terminatorEnd(text, grammar) : 0;
@@ -217,8 +219,11 @@ class ThinkStreamStripper {
 
   #partialHold(s) {
     const max = Math.min(s.length, this.#grammar.maxTagLen - 1);
-    for (let k = max; k >= 1; k--) {
-      if (this.#grammar.isTagPrefix(s.slice(s.length - k))) return k;
+    if (max === 0) return 0;
+    let idx = s.indexOf("<", s.length - max);
+    while (idx !== -1) {
+      if (this.#grammar.isTagPrefix(s.slice(idx))) return s.length - idx;
+      idx = s.indexOf("<", idx + 1);
     }
     return 0;
   }
@@ -226,7 +231,7 @@ class ThinkStreamStripper {
   // Opening tags inside a discarded think span still count as seen, or the
   // close that matches one would look like an orphan terminator afterwards.
   #noteOpens(discarded) {
-    if (!this.#grammar.nonce || !discarded) return;
+    if (!this.#grammar.nonce || !discarded || !discarded.includes("<")) return;
     for (
       let m = nextTag(discarded, 0, this.#grammar.openRe);
       m;
@@ -237,7 +242,25 @@ class ThinkStreamStripper {
   }
 
   feed(chunk) {
-    this.#carry += chunk;
+    if (this.#mode === "normal") {
+      if (this.#carry.length === 0) {
+        if (!chunk.includes("<")) return this.#lead(chunk);
+        this.#carry = chunk;
+      } else {
+        this.#carry += chunk;
+        if (!this.#carry.includes("<")) {
+          const plain = this.#carry;
+          this.#carry = "";
+          return this.#lead(plain);
+        }
+      }
+    } else {
+      this.#carry += chunk;
+      if (!this.#carry.includes("<")) {
+        this.#carry = "";
+        return "";
+      }
+    }
     let out = "";
     for (;;) {
       if (this.#mode === "normal") {
@@ -298,6 +321,10 @@ class ThinkStreamStripper {
       break;
     }
     return this.#lead(out);
+  }
+
+  get isSettledPassthrough() {
+    return this.#mode === "normal" && this.#carry.length === 0 && this.#leadSettled;
   }
 
   flush() {
@@ -361,23 +388,36 @@ class ThinkStreamStripper {
 }
 
 function eventBlock(block) {
-  const newline = block.includes("\r\n") ? "\r\n" : "\n";
-  const lines = block.split(/\r?\n/);
-  const dataLineIndex = lines.findIndex((line) => line.startsWith("data:"));
-  if (dataLineIndex === -1) return undefined;
-  const dataText = lines[dataLineIndex].slice(5).replace(/^ /, "");
-  if (!dataText || dataText === "[DONE]") return undefined;
-  try {
-    return { lines, dataLineIndex, newline, event: JSON.parse(dataText) };
-  } catch {
-    return undefined;
+  let pos = 0;
+  const len = block.length;
+  while (pos <= len) {
+    const nl = block.indexOf("\n", pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const contentEnd =
+      lineEnd > pos && block.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
+    if (block.startsWith("data:", pos)) {
+      let dataStart = pos + 5;
+      if (dataStart < contentEnd && block.charCodeAt(dataStart) === 32) dataStart += 1;
+      const dataText = block.slice(dataStart, contentEnd);
+      if (!dataText || dataText === "[DONE]") return undefined;
+      try {
+        return { block, lineStart: pos, contentEnd, event: JSON.parse(dataText) };
+      } catch {
+        return undefined;
+      }
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
   }
+  return undefined;
 }
 
 function rewrittenBlock(parsed, event) {
-  const lines = [...parsed.lines];
-  lines[parsed.dataLineIndex] = `data: ${JSON.stringify(event)}`;
-  return lines.join(parsed.newline);
+  return (
+    parsed.block.slice(0, parsed.lineStart) +
+    `data: ${JSON.stringify(event)}` +
+    parsed.block.slice(parsed.contentEnd)
+  );
 }
 
 function cleanMessageItem(item, options) {
@@ -398,19 +438,54 @@ function cleanMessageItem(item, options) {
 
 const CRLF_SEP = Buffer.from("\r\n\r\n");
 const LF_SEP = Buffer.from("\n\n");
+const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function fatalUtf8(buffer) {
-  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer);
+  if (isAscii(buffer)) return buffer.toString("latin1");
+  return FATAL_UTF8_DECODER.decode(buffer);
 }
 
-function findFrameEnd(buffer) {
-  const crlf = buffer.indexOf(CRLF_SEP);
-  const lf = buffer.indexOf(LF_SEP);
-  if (crlf !== -1 && (lf === -1 || crlf <= lf)) {
-    return { index: crlf, separator: CRLF_SEP };
+// Parse an integer `output_index` field directly from an SSE block when it
+// appears unambiguously once, returning -1 to fall back to JSON.parse.
+function singleOutputIndex(block) {
+  const key = '"output_index":';
+  const at = block.indexOf(key);
+  if (at === -1 || block.indexOf(key, at + key.length) !== -1) return -1;
+  let i = at + key.length;
+  while (i < block.length && block.charCodeAt(i) === 32) i++;
+  let n = 0;
+  let digits = 0;
+  while (i < block.length) {
+    const ch = block.charCodeAt(i);
+    if (ch >= 48 && ch <= 57) {
+      n = n * 10 + (ch - 48);
+      digits++;
+      i++;
+    } else {
+      break;
+    }
   }
-  if (lf !== -1) return { index: lf, separator: LF_SEP };
-  return undefined;
+  if (digits === 0) return -1;
+  while (i < block.length && block.charCodeAt(i) === 32) i++;
+  if (i < block.length) {
+    const end = block.charCodeAt(i);
+    if (end !== 44 && end !== 125) return -1; // must end at ',' or '}'
+  }
+  return n;
+}
+
+function findFrameEnd(buffer, from = 0) {
+  const lf = buffer.indexOf(LF_SEP, from);
+  if (lf === -1) {
+    const crlf = buffer.indexOf(CRLF_SEP, from);
+    return crlf !== -1 ? { index: crlf, separator: CRLF_SEP } : undefined;
+  }
+  // A CRLF separator only precedes `lf` if it fits inside [from, lf + 1).
+  const crlfRel = buffer.subarray(from, lf + 1).indexOf(CRLF_SEP);
+  if (crlfRel !== -1) {
+    return { index: from + crlfRel, separator: CRLF_SEP };
+  }
+  return { index: lf, separator: LF_SEP };
 }
 
 export class ReasoningTagStripper extends Transform {
@@ -473,35 +548,46 @@ export class ReasoningTagStripper extends Transform {
   }
 
   #emitBlocks(flush) {
-    while (this.#buffer.length && !this.#passthrough) {
-      const found = findFrameEnd(this.#buffer);
+    const buf = this.#buffer;
+    const len = buf.length;
+    let pos = 0;
+    while (pos < len && !this.#passthrough) {
+      const found = findFrameEnd(buf, pos);
       if (!found) {
-        if (!flush) return;
-        const original = this.#buffer;
+        if (!flush) {
+          this.#buffer = pos === 0 ? buf : buf.subarray(pos);
+          return;
+        }
+        const original = pos === 0 ? buf : buf.subarray(pos);
         this.#buffer = Buffer.alloc(0);
-        this.#emitFrame(original, Buffer.alloc(0));
+        this.#emitFrame(original, Buffer.alloc(0), original, buf, len);
         return;
       }
-      const block = this.#buffer.subarray(0, found.index);
+      const block = buf.subarray(pos, found.index);
       const separator = found.separator;
-      const original = this.#buffer.subarray(0, found.index + separator.length);
-      this.#buffer = this.#buffer.subarray(found.index + separator.length);
-      this.#emitFrame(original, separator, block);
+      const nextPos = found.index + separator.length;
+      const original = buf.subarray(pos, nextPos);
+      pos = nextPos;
+      this.#emitFrame(original, separator, block, buf, nextPos);
+    }
+    if (!this.#passthrough) {
+      this.#buffer = pos < len ? buf.subarray(pos) : Buffer.alloc(0);
     }
   }
 
-  #emitFrame(original, separator, block = original) {
+  #emitFrame(original, separator, block, sourceBuf, nextPos) {
     let text;
     try {
       text = fatalUtf8(block);
     } catch {
+      this.#buffer = nextPos < sourceBuf.length ? sourceBuf.subarray(nextPos) : Buffer.alloc(0);
       this.#disable(original);
       return;
     }
     const piece = this.#rewrite(text);
     if (piece === null) return;
     if (piece === text) {
-      this.push(Buffer.from(original));
+      this.push(original.length === sourceBuf.length ? original : Buffer.from(original));
       return;
     }
     this.push(Buffer.concat([Buffer.from(piece), separator]));
@@ -510,6 +596,21 @@ export class ReasoningTagStripper extends Transform {
   // Returns the (possibly rewritten) block text, or null to drop it (an
   // `output_text.delta` whose entire payload was reasoning).
   #rewrite(block) {
+    if (!block.includes("output_") && !block.includes("\\u")) return block;
+    // Fast-path for clean frames once the target message stream is settled:
+    // without `<` or `\u` escapes, no tag can exist and neither delta, done,
+    // nor output_item.done can change the block or stream state.
+    if (!block.includes("<") && !block.includes("\\u")) {
+      const idx = singleOutputIndex(block);
+      if (idx === 0 && this.#streams.get(0)?.isSettledPassthrough) return block;
+      if (
+        idx > 0 &&
+        this.#streams.get(idx)?.isSettledPassthrough &&
+        this.#streams.get(0)?.isSettledPassthrough
+      ) {
+        return block;
+      }
+    }
     const parsed = eventBlock(block);
     if (!parsed) return block;
     const event = parsed.event;

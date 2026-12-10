@@ -118,6 +118,7 @@ function collectToolCallIds(value) {
 export function createReasoningReplayTap({ onStore } = {}) {
   let reasoning = "";
   let toolCallIds = [];
+  let toolCallIdSet = null;
   let buffer = "";
 
   const endsTurn = (payload) => {
@@ -135,7 +136,10 @@ export function createReasoningReplayTap({ onStore } = {}) {
         reasoning = message.reasoning_content;
       }
       const ids = collectToolCallIds(message.tool_calls);
-      if (ids.length) toolCallIds = ids;
+      if (ids.length) {
+        toolCallIds = ids;
+        toolCallIdSet = null;
+      }
     }
     const delta = choice.delta;
     if (delta && typeof delta === "object") {
@@ -144,8 +148,19 @@ export function createReasoningReplayTap({ onStore } = {}) {
           reasoning += delta.reasoning_content;
         }
       }
-      const ids = collectToolCallIds(delta.tool_calls);
-      if (ids.length) toolCallIds = [...new Set([...toolCallIds, ...ids])];
+      const rawCalls = delta.tool_calls;
+      if (Array.isArray(rawCalls) && rawCalls.length) {
+        for (const call of rawCalls) {
+          const id = call?.id;
+          if (typeof id === "string" && id.length > 0) {
+            if (!toolCallIdSet) toolCallIdSet = new Set(toolCallIds);
+            if (!toolCallIdSet.has(id)) {
+              toolCallIdSet.add(id);
+              toolCallIds.push(id);
+            }
+          }
+        }
+      }
     }
   };
 
@@ -156,36 +171,59 @@ export function createReasoningReplayTap({ onStore } = {}) {
     }
     reasoning = "";
     toolCallIds = [];
+    toolCallIdSet = null;
   };
 
   return new Transform({
     transform(chunk, _encoding, callback) {
       try {
         const text = chunk.toString("utf8");
-        buffer += text;
-        // Cheap pre-check: skip JSON work for chunks that cannot carry either.
-        if (text.includes("reasoning_content") || text.includes("tool_calls") || text.includes("finish_reason")) {
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? "";
-          for (const line of lines) {
-            if (!line.startsWith("data:")) continue;
-            const payloadText = line.slice(5).trim();
-            if (!payloadText) continue;
-            if (payloadText === "[DONE]") {
-              finish();
-              continue;
+        // Cheap pre-check: skip line splitting & JSON work when neither the
+        // carried partial line nor the incoming chunk can carry tracked fields.
+        if (
+          text.includes("reasoning_content") ||
+          text.includes("tool_calls") ||
+          text.includes("finish_reason") ||
+          text.includes("[DONE]") ||
+          (buffer.length > 0 &&
+            (buffer.includes("reasoning_content") ||
+              buffer.includes("tool_calls") ||
+              buffer.includes("finish_reason")))
+        ) {
+          const combined = buffer.length > 0 ? buffer + text : text;
+          let pos = 0;
+          let nl = combined.indexOf("\n", pos);
+          while (nl !== -1) {
+            if (combined.startsWith("data:", pos)) {
+              const line = combined.slice(pos + 5, nl).trim();
+              if (line === "[DONE]") {
+                finish();
+              } else if (
+                line.length > 0 &&
+                (line.includes("reasoning_content") ||
+                  line.includes("tool_calls") ||
+                  line.includes("finish_reason"))
+              ) {
+                try {
+                  const payload = JSON.parse(line);
+                  ingest(payload);
+                  if (endsTurn(payload)) finish();
+                } catch {
+                  // A partial or non-JSON data line is not this tap's business.
+                }
+              }
             }
-            try {
-              const payload = JSON.parse(payloadText);
-              ingest(payload);
-              if (endsTurn(payload)) finish();
-            } catch {
-              // A partial or non-JSON data line is not this tap's business.
-            }
+            pos = nl + 1;
+            nl = combined.indexOf("\n", pos);
           }
-        } else if (buffer.includes("\n")) {
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? "";
+          buffer = pos < combined.length ? combined.slice(pos) : "";
+        } else {
+          const nl = text.lastIndexOf("\n");
+          if (nl !== -1) {
+            buffer = text.slice(nl + 1);
+          } else {
+            buffer += text;
+          }
         }
       } catch {
         // Observation must never disturb the relay.
